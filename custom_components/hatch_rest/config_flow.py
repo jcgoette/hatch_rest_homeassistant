@@ -149,7 +149,8 @@ class HatchBabyRestConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="no_devices_found")
 
         titles = {
-            address: name for (address, discovery) in self._discovered_devices.items()
+            address: discovery.name
+            for (address, discovery) in self._discovered_devices.items()
         }
         return self.async_show_form(
             step_id="user",

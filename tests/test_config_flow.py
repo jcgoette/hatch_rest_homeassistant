@@ -188,6 +188,46 @@ class TestHatchBabyRestConfigFlow:
         assert result["step_id"] == "user"
 
     @pytest.mark.asyncio
+    async def test_user_step_redisplay_labels_devices(
+        self, hass: HomeAssistant, mock_service_info
+    ):
+        """Re-reading the open user step must still label each device.
+
+        The second render skips the scan loop (the device is already cached),
+        so the form labels must come from the cached DiscoveredDevice rather
+        than a variable bound inside the loop.
+        """
+        mock_api = MagicMock()
+        mock_api.name = "Hatch Rest"
+        mock_api.refresh_data = AsyncMock()
+
+        with (
+            patch(
+                "custom_components.hatch_rest.config_flow.async_discovered_service_info",
+                return_value=[mock_service_info],
+            ),
+            patch(
+                "custom_components.hatch_rest.config_flow.async_ble_device_from_address",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "custom_components.hatch_rest.config_flow.PyHatchBabyRestAsync",
+                return_value=mock_api,
+            ),
+        ):
+            first = await hass.config_entries.flow.async_init(
+                DOMAIN,
+                context={"source": config_entries.SOURCE_USER},
+            )
+            again = await hass.config_entries.flow.async_configure(first["flow_id"])
+
+        assert again["type"] == FlowResultType.FORM
+        assert again["step_id"] == "user"
+        schema = again["data_schema"].schema
+        address_validator = next(iter(schema.values()))
+        assert list(address_validator.container.values()) == ["Hatch Rest"]
+
+    @pytest.mark.asyncio
     async def test_already_configured(self, hass: HomeAssistant, mock_service_info):
         """Test flow aborts if the device is already configured."""
 
