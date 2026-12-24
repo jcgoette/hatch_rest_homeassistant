@@ -21,9 +21,17 @@ from bleak_retry_connector import (
     establish_connection,
 )
 
+from homeassistant.exceptions import HomeAssistantError
+
 from .const import CHAR_FEEDBACK, CHAR_TX, PyHatchBabyRestSound
 
 _LOGGER = logging.getLogger(__name__)
+
+WRITE_ATTEMPTS = 2
+
+
+class HatchRestError(HomeAssistantError):
+    """Raised when the Hatch Rest cannot be reached or gives a bad response."""
 
 
 def _assert_value(check_val: list[str], index: int, assert_val: str):
@@ -143,35 +151,52 @@ class PyHatchBabyRestAsync:
                 self._active_operations,
             )
 
+    async def _write_command(self, command: str) -> None:
+        """Write a command to the device, retrying once if the write fails.
+
+        Commands set absolute values, so sending one twice is harmless.
+        """
+        for attempt in range(1, WRITE_ATTEMPTS + 1):
+            # establish_connection does its own retries, so a failure to connect is final
+            await self._client_connect()
+            if self._client is None:
+                raise HatchRestError(f"Could not connect to Hatch Rest {self.address}")
+            try:
+                await self._client.write_gatt_char(
+                    char_specifier=CHAR_TX,
+                    data=bytearray(command, "utf-8"),
+                    response=True,
+                )
+            except Exception as e:
+                if attempt == WRITE_ATTEMPTS:
+                    raise HatchRestError(
+                        f"Failed to send command to Hatch Rest {self.address}: {e!r}"
+                    ) from e
+                _LOGGER.debug("Write failed, trying again -- %r", e)
+            else:
+                return
+
     async def _send_command(self, command: str):
         """Send a command do the device.
 
         :param command: The command to send.
+        :raises HatchRestError: The command could not be sent, or the state could not
+            be read back afterwards.
         """
         if log_timing := _LOGGER.isEnabledFor(logging.DEBUG):
             start = monotonic()
             _LOGGER.debug("Started _send_command at %s", datetime.now().isoformat())
 
         self._set_active_operations(1)
-        await self._client_connect()
-
         try:
-            await self._client.write_gatt_char(  # pyright: ignore[reportOptionalMemberAccess]
-                char_specifier=CHAR_TX,
-                data=bytearray(command, "utf-8"),
-                response=True,
-            )
-
-        except (
-            BleakNotFoundError,
-            BleakOutOfConnectionSlotsError,
-            BleakAbortedError,
-            BleakConnectionError,
-            Exception,  # noqa: BLE001
-        ) as e:
-            _LOGGER.warning("Exception during _send_command -- %r", e)
-
+            await self._write_command(command)
+        except BaseException:
+            # refresh_data won't run, so release the connection here
+            self._set_active_operations(-1)
+            await self._client_disconnect()
+            raise
         self._set_active_operations(-1)
+
         # seemingly need some time for Hatch Rest to "catch up"
         await asyncio.sleep(1)
         await self.refresh_data()
@@ -184,16 +209,21 @@ class PyHatchBabyRestAsync:
             )
 
     async def refresh_data(self):
-        """Refresh data from Hatch Rest device."""
+        """Refresh data from Hatch Rest device.
+
+        :raises HatchRestError: The state could not be read.
+        """
         if log_timing := _LOGGER.isEnabledFor(logging.DEBUG):
             start = monotonic()
             _LOGGER.debug("Started refresh_data at %s", datetime.now().isoformat())
 
         self._set_active_operations(1)
-        await self._client_connect()
-
         try:
-            raw_char_read = await self._client.read_gatt_char(CHAR_FEEDBACK)  # pyright: ignore[reportOptionalMemberAccess]
+            await self._client_connect()
+            if self._client is None:
+                raise HatchRestError(f"Could not connect to Hatch Rest {self.address}")
+
+            raw_char_read = await self._client.read_gatt_char(CHAR_FEEDBACK)
             _LOGGER.debug("Raw char read from refresh_data: %s", raw_char_read)
 
             response = [hex(x) for x in raw_char_read]
@@ -221,17 +251,15 @@ class PyHatchBabyRestAsync:
             self.power = power
             _LOGGER.debug("refresh_data power: %s", self.power)
 
-        except (
-            BleakNotFoundError,
-            BleakOutOfConnectionSlotsError,
-            BleakAbortedError,
-            BleakConnectionError,
-            Exception,  # noqa: BLE001
-        ) as e:
-            _LOGGER.warning("Exception during refresh_data -- %r", e)
-
-        self._set_active_operations(-1)
-        await self._client_disconnect()
+        except HatchRestError:
+            raise
+        except Exception as e:
+            raise HatchRestError(
+                f"Failed to read state from Hatch Rest {self.address}: {e!r}"
+            ) from e
+        finally:
+            self._set_active_operations(-1)
+            await self._client_disconnect()
 
         if log_timing:
             _LOGGER.debug(

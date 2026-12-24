@@ -140,8 +140,9 @@ class HatchBabyRestConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 hatch_rest_device = PyHatchBabyRestAsync(ble_device)
                 await hatch_rest_device.refresh_data()
             except Exception as e:  # noqa: BLE001
-                _LOGGER.debug("Unexpected error during async_step_user: %r", e)
-                return self.async_abort(reason="unknown")
+                # One unreachable device shouldn't hide the others
+                _LOGGER.debug("Skipping %s in async_step_user: %r", address, e)
+                continue
             name = hatch_rest_device.name
             self._discovered_devices[address] = DiscoveredDevice(
                 name or "", discovery_info, hatch_rest_device
