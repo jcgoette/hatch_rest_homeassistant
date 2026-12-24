@@ -121,7 +121,9 @@ class HatchBabyRestConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self._async_create_entry_from_discovery(user_input)
 
         current_addresses = self._async_current_ids()
-        for discovery_info in async_discovered_service_info(self.hass):
+        # Copy first: this iterates over live Bluetooth data, which can change while
+        # the loop body awaits a connection.
+        for discovery_info in list(async_discovered_service_info(self.hass)):
             address = discovery_info.address
             if address in current_addresses or address in self._discovered_devices:
                 continue
