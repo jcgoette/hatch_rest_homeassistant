@@ -121,7 +121,9 @@ class HatchBabyRestConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self._async_create_entry_from_discovery(user_input)
 
         current_addresses = self._async_current_ids()
-        for discovery_info in async_discovered_service_info(self.hass):
+        # Copy first: this iterates over live Bluetooth data, which can change while
+        # the loop body awaits a connection.
+        for discovery_info in list(async_discovered_service_info(self.hass)):
             address = discovery_info.address
             if address in current_addresses or address in self._discovered_devices:
                 continue
@@ -138,8 +140,9 @@ class HatchBabyRestConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 hatch_rest_device = PyHatchBabyRestAsync(ble_device)
                 await hatch_rest_device.refresh_data()
             except Exception as e:  # noqa: BLE001
-                _LOGGER.debug("Unexpected error during async_step_user: %r", e)
-                return self.async_abort(reason="unknown")
+                # One unreachable device shouldn't hide the others
+                _LOGGER.debug("Skipping %s in async_step_user: %r", address, e)
+                continue
             name = hatch_rest_device.name
             self._discovered_devices[address] = DiscoveredDevice(
                 name or "", discovery_info, hatch_rest_device
