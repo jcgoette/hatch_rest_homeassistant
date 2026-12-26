@@ -39,6 +39,11 @@ def _assert_value(check_val: list[str], index: int, assert_val: str):
         raise ValueError(f'response[{index}] "{check_val[index]}" != "{assert_val}"')
 
 
+def _is_power_on(power_byte: int) -> bool:
+    """Return whether the power byte means the device is on."""
+    return not power_byte & 0b11000000
+
+
 class PyHatchBabyRestAsync:
     """An asynchronous interface to a Hatch Rest device using bleak."""
 
@@ -61,6 +66,11 @@ class PyHatchBabyRestAsync:
         self.volume: int | None = None
         self.power: bool | None = None
 
+        # device clock (seconds) at the time of the cached state
+        self._state_time: int | None = None
+        # last out-of-date advertisement time, by Bluetooth source
+        self._rejected_times: dict[str, int] = {}
+
     def _set_active_operations(self, amount: int):
         """Change the number of running tasks."""
         if amount > 0:
@@ -70,6 +80,51 @@ class PyHatchBabyRestAsync:
             _LOGGER.debug("Decrementing self._active_operations by %d", abs(amount))
             self._active_operations -= 1
         _LOGGER.debug("self._active_operations = %d", self._active_operations)
+
+    def update_from_advertisement(self, data: bytes, source: str) -> bool:
+        """Update the cached state from the device's manufacturer data.
+
+        Unlike CHAR_FEEDBACK, this is live: it includes changes made with the buttons
+        or the Hatch app. The layout is:
+
+            ? T <time: 4> C <r g b brightness> S <sound volume> E <5> P <power> e <1>
+
+        :param data: The manufacturer data.
+        :param source: The Bluetooth adapter or proxy it came from.
+        :returns: Whether the advertisement was used.
+        """
+        if (
+            len(data) < 22
+            or data[1:2] != b"T"
+            or data[6:7] != b"C"
+            or data[11:12] != b"S"
+            or data[20:21] != b"P"
+        ):
+            _LOGGER.debug("Ignoring unknown advertisement: %s", data.hex())
+            return False
+
+        # A proxy can repeat manufacturer data it received a while ago. That copy's time
+        # stands still, so an older time that moves forward means the clock was reset.
+        time = int.from_bytes(data[2:6], "big")
+        if self._state_time is not None and time < self._state_time:
+            previous = self._rejected_times.get(source)
+            if previous is None or time <= previous:
+                self._rejected_times[source] = time
+                return False
+            _LOGGER.debug("Device clock went back to %d", time)
+        self._rejected_times.clear()
+        self._state_time = time
+
+        self.color = (data[7], data[8], data[9])
+        self.brightness = data[10]
+        try:
+            self.sound = PyHatchBabyRestSound(data[12])
+        except ValueError:
+            _LOGGER.debug("Unknown sound: %d", data[12])
+            self.sound = None
+        self.volume = data[13]
+        self.power = _is_power_on(data[21])
+        return True
 
     def _client_disconnected(self, client: BleakClientWithServiceCache) -> None:
         """Callback for when the client disconnects."""
@@ -238,7 +293,16 @@ class PyHatchBabyRestAsync:
             sound = PyHatchBabyRestSound(int(response[11], 16))
             volume = int(response[12], 16)
 
-            power = not bool(int("11000000", 2) & int(response[14], 16))
+            power = _is_power_on(raw_char_read[14])
+
+            # The device only updates this after a Bluetooth command, so it can be
+            # much older than the last advertisement
+            if raw_char_read[0:1] == b"T":
+                time = int.from_bytes(raw_char_read[1:5], "big")
+                if self._state_time is not None and time < self._state_time:
+                    _LOGGER.debug("Ignoring out-of-date state from refresh_data")
+                    return
+                self._state_time = time
 
             self.color = (red, green, blue)
             _LOGGER.debug("refresh_data color: %s", self.color)
