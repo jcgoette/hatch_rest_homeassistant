@@ -3,7 +3,11 @@
 from datetime import timedelta
 import logging
 
-from homeassistant.core import HomeAssistant
+from homeassistant.components.bluetooth import (
+    BluetoothChange,
+    BluetoothServiceInfoBleak,
+)
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
@@ -13,7 +17,7 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from .api import PyHatchBabyRestAsync
-from .const import DOMAIN, PyHatchBabyRestSound
+from .const import DOMAIN, MANUFACTURER_ID, PyHatchBabyRestSound
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,6 +59,20 @@ class HatchBabyRestUpdateCoordinator(DataUpdateCoordinator):
         }
         _LOGGER.debug("Data updated: %s", data)
         return data
+
+    @callback
+    def async_handle_advertisement(
+        self, service_info: BluetoothServiceInfoBleak, change: BluetoothChange
+    ) -> None:
+        """Update from the state that the device broadcasts."""
+        data = service_info.manufacturer_data.get(MANUFACTURER_ID)
+        if not data or not self.hatch_rest_device.update_from_advertisement(
+            data, service_info.source
+        ):
+            return
+        # These arrive about every second, so only publish changes
+        if (new_data := self.get_current_data()) != self.data:
+            self.async_set_updated_data(new_data)
 
     async def _async_update_data(
         self,

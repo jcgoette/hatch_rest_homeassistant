@@ -147,18 +147,22 @@ class HatchBabyRestMediaPlayer(HatchBabyRestEntity, MediaPlayerEntity):  # pyrig
 
     async def async_media_play(self) -> None:
         """Play the media player."""
-        if not self._hatch_rest_device.power:
-            _LOGGER.debug("media_player _hatch_rest_device power not on -- turning on")
-            await self._hatch_rest_device.turn_power_on()
-        if previous_sound := self._previous_sound:
-            _LOGGER.debug(
-                "media_player setting source = %d (%s)",
-                previous_sound,
-                PyHatchBabyRestSound(previous_sound).name,
-            )
-            await self._hatch_rest_device.set_sound(previous_sound)
-
-        # https://developers.home-assistant.io/docs/integration_fetching_data/
-        # If this method is used on a coordinator that polls, it will reset the time until the next time it will poll for data.
-        # each _send_command calls _refresh_data and updates API data states, so use that
-        self.coordinator.async_set_updated_data(self.coordinator.get_current_data())
+        try:
+            if not self._hatch_rest_device.power:
+                _LOGGER.debug(
+                    "media_player _hatch_rest_device power not on -- turning on"
+                )
+                await self._hatch_rest_device.turn_power_on()
+            if previous_sound := self._previous_sound:
+                _LOGGER.debug(
+                    "media_player setting source = %d (%s)",
+                    previous_sound,
+                    PyHatchBabyRestSound(previous_sound).name,
+                )
+                await self._hatch_rest_device.set_sound(previous_sound)
+        finally:
+            # Publish whatever did get through if a later command fails
+            # https://developers.home-assistant.io/docs/integration_fetching_data/
+            # If this method is used on a coordinator that polls, it will reset the time until the next time it will poll for data.
+            # each _send_command calls _refresh_data and updates API data states, so use that
+            self.coordinator.async_set_updated_data(self.coordinator.get_current_data())

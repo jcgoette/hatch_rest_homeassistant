@@ -43,6 +43,18 @@ async def async_setup_entry(
     await coordinator.async_config_entry_first_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
+    entry.async_on_unload(
+        bluetooth.async_register_callback(
+            hass,
+            coordinator.async_handle_advertisement,
+            # connectable=False also accepts adapters that can only listen
+            bluetooth.BluetoothCallbackMatcher(
+                address=address.upper(), connectable=False
+            ),
+            bluetooth.BluetoothScanningMode.ACTIVE,
+        )
+    )
+
     return True
 
 

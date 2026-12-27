@@ -59,13 +59,13 @@ class TestHatchBabyRestSwitch:
     async def test_async_turn_on_when_already_on(
         self, switch_entity: HatchBabyRestSwitch
     ):
-        """Test turning on when switch is already on does nothing."""
+        """The command is sent anyway, because the cached state can be out of date."""
         switch_entity.coordinator.data["power"] = True
         switch_entity._hatch_rest_device.turn_power_on = AsyncMock()
 
         await switch_entity.async_turn_on()
 
-        switch_entity._hatch_rest_device.turn_power_on.assert_not_called()
+        switch_entity._hatch_rest_device.turn_power_on.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_async_turn_off_when_on(self, switch_entity: HatchBabyRestSwitch):
@@ -84,10 +84,10 @@ class TestHatchBabyRestSwitch:
     async def test_async_turn_off_when_already_off(
         self, switch_entity: HatchBabyRestSwitch
     ):
-        """Test turning off when switch is already off does nothing."""
+        """The command is sent anyway, because the cached state can be out of date."""
         switch_entity.coordinator.data["power"] = False
         switch_entity._hatch_rest_device.turn_power_off = AsyncMock()
 
         await switch_entity.async_turn_off()
 
-        switch_entity._hatch_rest_device.turn_power_off.assert_not_called()
+        switch_entity._hatch_rest_device.turn_power_off.assert_called_once()
