@@ -1,5 +1,6 @@
 """Tests for reading the state that the device broadcasts."""
 
+import random
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -29,6 +30,13 @@ def adv(time=LIVE_TIME, power=0x01, sound=13, brightness=22) -> bytes:
     data[2:6] = time.to_bytes(4, "big")
     data[10], data[12], data[21] = brightness, sound, power
     return bytes(data)
+
+
+def feedback(time, power) -> bytearray:
+    """Build a CHAR_FEEDBACK read like FEEDBACK."""
+    data = bytearray(FEEDBACK)
+    data[1:5], data[14] = time.to_bytes(4, "big"), power
+    return data
 
 
 def service_info(data: bytes, source: str = "proxy") -> MagicMock:
@@ -96,14 +104,84 @@ def test_old_copy_from_another_proxy_is_ignored(api):
     assert api.power is False
 
 
-def test_device_clock_reset(api):
+@pytest.fixture
+def clock():
+    """Control the local time."""
+    with patch("custom_components.hatch_rest.api.monotonic", return_value=0.0) as mock:
+        yield mock
+
+
+@pytest.mark.parametrize("interval", [1, 20])
+def test_device_clock_reset(api, clock, interval):
     """After a power cut the clock can restart, so older times must work again."""
     api.update_from_advertisement(LIVE, "a")
-    assert not api.update_from_advertisement(adv(time=100, power=0xC2), "a")
+    accepted_after = None
+    for elapsed in range(0, 61, interval):
+        clock.return_value = float(elapsed)
+        if api.update_from_advertisement(adv(time=100 + elapsed, power=0xC2), "a"):
+            accepted_after = elapsed
+            break
+    assert accepted_after == max(10, interval)
+    assert api.power is False
+    # The other proxy still has a copy from before the reset, seen once at most
+    api.update_from_advertisement(CACHED, "b")
+    assert not api.update_from_advertisement(CACHED, "b")
+
+
+def test_late_advertisements_are_not_a_clock_reset(api, clock):
+    """Several advertisements from before a command can arrive after it."""
+    api.update_from_advertisement(adv(power=0xC2), "a")
+    for late in range(9, 0, -1):
+        clock.return_value += 0.1
+        assert not api.update_from_advertisement(adv(time=LIVE_TIME - late), "b")
+    assert api.power is False
+
+
+def test_slow_proxy_is_not_a_clock_reset(api, clock):
+    """A proxy that is always two seconds late never replaces newer state."""
+    for second in range(60):
+        clock.return_value = float(second)
+        assert api.update_from_advertisement(adv(LIVE_TIME + second, 0xC2), "a")
+        assert not api.update_from_advertisement(adv(LIVE_TIME + second - 2), "b")
+    assert api.power is False
+
+
+@pytest.mark.parametrize("from_advertisement", [True, False])
+async def test_command_after_clock_reset(api, from_advertisement):
+    """The read after a command is used even if the device's clock went back."""
+    if from_advertisement:
+        api.update_from_advertisement(adv(power=0xC2), "a")
+    else:
+        await api.refresh_data()
+    assert api.power is False
+    api._client = AsyncMock(is_connected=True)
+    api._client.read_gatt_char.return_value = feedback(time=100, power=0x01)
+    with patch(
+        "custom_components.hatch_rest.api.asyncio.sleep", new_callable=AsyncMock
+    ):
+        await api.turn_power_on()
+    assert api.power is True
     assert api.update_from_advertisement(adv(time=101, power=0xC2), "a")
     assert api.power is False
-    assert api.update_from_advertisement(adv(time=102), "a")
+
+
+async def test_poll_after_clock_reset_without_advertisements(api):
+    """Polling keeps working after a clock change if no broadcasts are heard."""
+    await api.refresh_data()
+    api._client = AsyncMock(is_connected=True)
+    api._client.read_gatt_char.return_value = feedback(time=100, power=0x01)
+    await api.refresh_data()
     assert api.power is True
+
+
+def test_random_data_never_raises(api):
+    """Broadcasts can be corrupted."""
+    rng = random.Random(1)
+    for _ in range(5000):
+        api.update_from_advertisement(rng.randbytes(rng.randrange(40)), "a")
+        data = bytearray(adv(time=rng.getrandbits(32)))
+        data[rng.randrange(len(data))] = rng.getrandbits(8)
+        api.update_from_advertisement(bytes(data), rng.choice("abc"))
 
 
 async def test_out_of_date_read_does_not_replace_live_state(api):

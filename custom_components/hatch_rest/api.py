@@ -29,6 +29,11 @@ _LOGGER = logging.getLogger(__name__)
 
 WRITE_ATTEMPTS = 2
 
+# How long broadcasts must keep an earlier time before it counts as a clock change, and
+# how closely they must follow real time meanwhile (seconds)
+CLOCK_RESET_DELAY = 10
+CLOCK_RESET_TOLERANCE = 5
+
 
 class HatchRestError(HomeAssistantError):
     """Raised when the Hatch Rest cannot be reached or gives a bad response."""
@@ -58,6 +63,7 @@ class PyHatchBabyRestAsync:
         # connection synchronization primitizes / state
         self._connection_cv = asyncio.Condition()
         self._connecting: bool = False
+        self._connect_cancelled: bool = False
 
         # cached device state
         self.color: tuple[int, int, int] | None = None
@@ -68,8 +74,11 @@ class PyHatchBabyRestAsync:
 
         # device clock (seconds) at the time of the cached state
         self._state_time: int | None = None
-        # last out-of-date advertisement time, by Bluetooth source
-        self._rejected_times: dict[str, int] = {}
+        self._state_from_advertisement: bool = False
+        # last advertisement, by Bluetooth source
+        self._last_advertisements: dict[str, bytes] = {}
+        # (device time, local time) of the first out-of-date advertisement, by source
+        self._out_of_date: dict[str, tuple[int, float]] = {}
 
     def _set_active_operations(self, amount: int):
         """Change the number of running tasks."""
@@ -80,6 +89,20 @@ class PyHatchBabyRestAsync:
             _LOGGER.debug("Decrementing self._active_operations by %d", abs(amount))
             self._active_operations -= 1
         _LOGGER.debug("self._active_operations = %d", self._active_operations)
+
+    def _clock_was_reset(self, time: int, source: str) -> bool:
+        """Return whether an out-of-date advertisement means the clock was changed.
+
+        Late advertisements also have an earlier time, but they stop within seconds.
+        After a change, the earlier time keeps running at normal speed.
+        """
+        now = monotonic()
+        first_time, first_seen = self._out_of_date.setdefault(source, (time, now))
+        elapsed = now - first_seen
+        if abs(time - first_time - elapsed) > CLOCK_RESET_TOLERANCE:
+            self._out_of_date[source] = (time, now)
+            return False
+        return elapsed >= CLOCK_RESET_DELAY
 
     def update_from_advertisement(self, data: bytes, source: str) -> bool:
         """Update the cached state from the device's manufacturer data.
@@ -103,17 +126,19 @@ class PyHatchBabyRestAsync:
             _LOGGER.debug("Ignoring unknown advertisement: %s", data.hex())
             return False
 
-        # A proxy can repeat manufacturer data it received a while ago. That copy's time
-        # stands still, so an older time that moves forward means the clock was reset.
+        # A proxy can repeat manufacturer data it received a while ago
+        if self._last_advertisements.get(source) == data:
+            return False
+        self._last_advertisements[source] = data
+
         time = int.from_bytes(data[2:6], "big")
         if self._state_time is not None and time < self._state_time:
-            previous = self._rejected_times.get(source)
-            if previous is None or time <= previous:
-                self._rejected_times[source] = time
+            if not self._clock_was_reset(time, source):
                 return False
             _LOGGER.debug("Device clock went back to %d", time)
-        self._rejected_times.clear()
+        self._out_of_date.clear()
         self._state_time = time
+        self._state_from_advertisement = True
 
         self.color = (data[7], data[8], data[9])
         self.brightness = data[10]
@@ -142,17 +167,21 @@ class PyHatchBabyRestAsync:
                 )
                 return
 
-            if self._connecting:
+            while self._connecting:
                 _LOGGER.debug(
                     "self._connecting = %s -- wait for connection to establish",
                     self._connecting,
                 )
                 await self._connection_cv.wait()
-                return
+                # Share the result, unless that attempt was cancelled
+                if not self._connecting and not self._connect_cancelled:
+                    return
 
             _LOGGER.debug("No existing connection -- setting self._connecting = True")
             self._connecting = True
+            self._connect_cancelled = False
 
+        client = None
         try:
             client = await establish_connection(
                 BleakClientWithServiceCache,
@@ -170,12 +199,17 @@ class PyHatchBabyRestAsync:
             Exception,  # noqa: BLE001
         ) as e:
             _LOGGER.warning("Exception during _client_connect -- %r", e)
-            client = None
 
-        async with self._connection_cv:
+        except asyncio.CancelledError:
+            self._connect_cancelled = True
+            raise
+
+        finally:
+            # Also when cancelled, or every later command would wait forever
             self._connecting = False
             self._client = client
-            self._connection_cv.notify_all()
+            async with self._connection_cv:
+                self._connection_cv.notify_all()
 
     async def _client_disconnect(self) -> None:
         """Disconnect from the device."""
@@ -245,6 +279,8 @@ class PyHatchBabyRestAsync:
         self._set_active_operations(1)
         try:
             await self._write_command(command)
+            # seemingly need some time for Hatch Rest to "catch up"
+            await asyncio.sleep(1)
         except BaseException:
             # refresh_data won't run, so release the connection here
             self._set_active_operations(-1)
@@ -252,9 +288,7 @@ class PyHatchBabyRestAsync:
             raise
         self._set_active_operations(-1)
 
-        # seemingly need some time for Hatch Rest to "catch up"
-        await asyncio.sleep(1)
-        await self.refresh_data()
+        await self.refresh_data(after_command=True)
 
         if log_timing:
             _LOGGER.debug(
@@ -263,9 +297,10 @@ class PyHatchBabyRestAsync:
                 monotonic() - start,  # pyright: ignore[reportPossiblyUnboundVariable]
             )
 
-    async def refresh_data(self):
+    async def refresh_data(self, after_command: bool = False):
         """Refresh data from Hatch Rest device.
 
+        :param after_command: Whether a command was just sent, so the state is current.
         :raises HatchRestError: The state could not be read.
         """
         if log_timing := _LOGGER.isEnabledFor(logging.DEBUG):
@@ -295,14 +330,20 @@ class PyHatchBabyRestAsync:
 
             power = _is_power_on(raw_char_read[14])
 
-            # The device only updates this after a Bluetooth command, so it can be
-            # much older than the last advertisement
+            # Without a command, this can be much older than the last advertisement
             if raw_char_read[0:1] == b"T":
                 time = int.from_bytes(raw_char_read[1:5], "big")
-                if self._state_time is not None and time < self._state_time:
+                if (
+                    not after_command
+                    and self._state_from_advertisement
+                    and self._state_time is not None
+                    and time < self._state_time
+                ):
                     _LOGGER.debug("Ignoring out-of-date state from refresh_data")
                     return
                 self._state_time = time
+                self._state_from_advertisement = False
+                self._out_of_date.clear()
 
             self.color = (red, green, blue)
             _LOGGER.debug("refresh_data color: %s", self.color)
