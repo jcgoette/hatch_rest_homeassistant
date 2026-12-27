@@ -78,7 +78,7 @@ class TestHatchBabyRestUpdateCoordinator:
             "volume": 50,
         }
 
-        mock_hatch_api.refresh_data.side_effect = Exception("Connection failed")
+        mock_hatch_api.refresh_data = AsyncMock(return_value=False)
 
         data = await coordinator._async_update_data()
 
@@ -98,7 +98,7 @@ class TestHatchBabyRestUpdateCoordinator:
         )
         coordinator.data = None
 
-        mock_hatch_api.refresh_data.side_effect = Exception("Connection failed")
+        mock_hatch_api.refresh_data = AsyncMock(return_value=False)
 
         with pytest.raises(UpdateFailed, match="Device update failed"):
             await coordinator._async_update_data()
@@ -150,3 +150,65 @@ class TestHatchBabyRestEntity:
         entity = HatchBabyRestEntity(mock_coordinator)
 
         assert entity.device_name == "Hatch Rest"
+
+
+class TestUnavailableAfterRepeatedFailures:
+    """Entities go unavailable after 3 consecutive failed refreshes."""
+
+    @pytest.fixture
+    def coordinator(self, hass: HomeAssistant, mock_hatch_api: AsyncMock):
+        coordinator = HatchBabyRestUpdateCoordinator(
+            hass,
+            unique_id="aabbccddeeff",
+            hatch_rest_device=mock_hatch_api,
+        )
+        coordinator.data = {
+            "brightness": 50,
+            "color": (100, 100, 100),
+            "power": False,
+            "sound": PyHatchBabyRestSound.rain,
+            "volume": 50,
+        }
+        return coordinator
+
+    @pytest.mark.asyncio
+    async def test_two_failures_stay_available(self, coordinator, mock_hatch_api):
+        mock_hatch_api.refresh_data = AsyncMock(return_value=False)
+        for _ in range(2):
+            data = await coordinator._async_update_data()
+            assert data["brightness"] == 50
+
+    @pytest.mark.asyncio
+    async def test_third_failure_raises_update_failed(
+        self, coordinator, mock_hatch_api
+    ):
+        mock_hatch_api.refresh_data = AsyncMock(return_value=False)
+        await coordinator._async_update_data()
+        await coordinator._async_update_data()
+        with pytest.raises(UpdateFailed, match="3 times in a row"):
+            await coordinator._async_update_data()
+
+    @pytest.mark.asyncio
+    async def test_success_resets_failure_count(self, coordinator, mock_hatch_api):
+        mock_hatch_api.refresh_data = AsyncMock(return_value=False)
+        await coordinator._async_update_data()
+        await coordinator._async_update_data()
+        mock_hatch_api.refresh_data = AsyncMock(return_value=True)
+        data = await coordinator._async_update_data()
+        assert data["brightness"] == 128
+        # Two more failures after recovery stay available.
+        mock_hatch_api.refresh_data = AsyncMock(return_value=False)
+        coordinator.data = data
+        await coordinator._async_update_data()
+        await coordinator._async_update_data()
+
+    @pytest.mark.asyncio
+    async def test_recovery_after_unavailable(self, coordinator, mock_hatch_api):
+        mock_hatch_api.refresh_data = AsyncMock(return_value=False)
+        await coordinator._async_update_data()
+        await coordinator._async_update_data()
+        with pytest.raises(UpdateFailed):
+            await coordinator._async_update_data()
+        mock_hatch_api.refresh_data = AsyncMock(return_value=True)
+        data = await coordinator._async_update_data()
+        assert data["power"] is True

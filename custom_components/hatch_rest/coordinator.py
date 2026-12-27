@@ -36,9 +36,7 @@ class HatchBabyRestUpdateCoordinator(DataUpdateCoordinator):
         )
         self.unique_id = unique_id
         self.hatch_rest_device = hatch_rest_device
-        self._last_data: dict[
-            str, int | tuple[int, int, int] | bool | PyHatchBabyRestSound | None
-        ] = {}
+        self._consecutive_failures = 0
 
     def get_current_data(
         self,
@@ -60,20 +58,19 @@ class HatchBabyRestUpdateCoordinator(DataUpdateCoordinator):
         self,
     ) -> dict[str, int | tuple[int, int, int] | bool | PyHatchBabyRestSound | None]:
         _LOGGER.debug("Starting coordinator async update")
-        self._last_data = self.data if self.data else {}
-        try:
-            await self.hatch_rest_device.refresh_data()
-        except Exception as e:
-            _LOGGER.warning(
-                "_async_update_data failed to refresh Hatch Rest data: %r", e
-            )
-            # Don’t raise; use previous successful data if available
-            if self._last_data:
-                _LOGGER.debug("Using cached data due to _async_update_data failure")
-                return self._last_data
-            raise UpdateFailed(f"Device update failed: {e}") from e
-        else:
+        if await self.hatch_rest_device.refresh_data():
+            self._consecutive_failures = 0
             return self.get_current_data()
+        self._consecutive_failures += 1
+        _LOGGER.debug(
+            "Refresh failed (%d consecutive)", self._consecutive_failures
+        )
+        # Tolerate transient BLE drops; mark unavailable after 3 in a row.
+        if self._consecutive_failures < 3 and self.data:
+            return self.data
+        raise UpdateFailed(
+            f"Device update failed {self._consecutive_failures} times in a row"
+        )
 
 
 class HatchBabyRestEntity(CoordinatorEntity[HatchBabyRestUpdateCoordinator]):
